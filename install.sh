@@ -3,6 +3,11 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/sauravsood/print-bridge/main/install.sh | sudo bash
 #   curl -fsSL https://raw.githubusercontent.com/sauravsood/print-bridge/main/install.sh | sudo bash -s -- <CLOUDFLARE_TUNNEL_TOKEN>
+#   curl -fsSL https://raw.githubusercontent.com/sauravsood/print-bridge/main/install.sh | sudo bash -s -- --direct-printer
+#
+# --direct-printer: the printer is cabled straight into the Pi's Ethernet port and the Pi
+# gets online over Wi-Fi. The Pi then hands the printer a fixed address (10.42.0.50), so
+# router restarts and lease changes can't move it. Once set up, later runs keep it.
 #
 # Safe to run again: it pulls the latest code and restarts the service.
 set -euo pipefail
@@ -12,10 +17,16 @@ BRANCH="${PRINT_BRIDGE_BRANCH:-main}"
 # The token is the argument starting with "eyJ"; this also tolerates people pasting
 # Cloudflare's whole "cloudflared service install <token>" after the "--".
 TOKEN=""
+DIRECT_PRINTER=""
+OTHER_ARGS=0
 for arg in "$@"; do
-  case "$arg" in eyJ*) TOKEN="$arg" ;; esac
+  case "$arg" in
+    eyJ*) TOKEN="$arg" ;;
+    --direct-printer) DIRECT_PRINTER=1 ;;
+    *) OTHER_ARGS=$((OTHER_ARGS + 1)) ;;
+  esac
 done
-if [ -z "$TOKEN" ] && [ $# -gt 0 ]; then
+if [ -z "$TOKEN" ] && [ "$OTHER_ARGS" -gt 0 ]; then
   echo "Couldn't find the tunnel token in what you passed (it starts with 'eyJ')."
   echo "Usage: curl -fsSL .../install.sh | sudo bash -s -- eyJ...your-token..."
   exit 1
@@ -76,10 +87,44 @@ if [ -n "$TOKEN" ]; then
   cloudflared service install "$TOKEN"
 fi
 
+# Printer cabled straight to the Pi: share eth0 and give the printer a fixed address.
+DIRECT_CONN="printer-link"
+DIRECT_IP="10.42.0.50"
+if [ -z "$DIRECT_PRINTER" ] && command -v nmcli >/dev/null && nmcli -t -f NAME con show 2>/dev/null | grep -qx "$DIRECT_CONN"; then
+  DIRECT_PRINTER=1   # set up on an earlier run: keep it
+fi
+if [ -n "$DIRECT_PRINTER" ]; then
+  echo "==> Setting up the direct printer cable (eth0)"
+  command -v nmcli >/dev/null || { echo "--direct-printer needs NetworkManager (Raspberry Pi OS Bookworm or later)."; exit 1; }
+  $APT install -y -qq dnsmasq-base >/dev/null
+  if ! nmcli -t -f NAME con show | grep -qx "$DIRECT_CONN"; then
+    nmcli con add type ethernet ifname eth0 con-name "$DIRECT_CONN" \
+      ipv4.method shared ipv4.addresses 10.42.0.1/24 ipv6.method disabled \
+      connection.autoconnect-priority 100 >/dev/null
+  fi
+  install -d -m 0755 /etc/NetworkManager/dnsmasq-shared.d
+  # Authoritative: printers keep asking for their old router address after a move,
+  # and a non-authoritative server silently ignores that instead of saying no.
+  # The wildcard host entry gives whatever is plugged in (the printer) the same address every time.
+  cat > /etc/NetworkManager/dnsmasq-shared.d/print-bridge.conf <<CONF
+dhcp-authoritative
+dhcp-host=*:*:*:*:*:*,$DIRECT_IP
+log-dhcp
+CONF
+  rm -f /etc/NetworkManager/dnsmasq-shared.d/printer.conf
+  nmcli con up "$DIRECT_CONN" >/dev/null || echo "Couldn't bring up eth0 yet. Is the printer cable plugged in?"
+  # Point the bridge at the printer if it hasn't been told an address yet.
+  SETTINGS=/var/lib/print-bridge/settings.json
+  if [ ! -s "$SETTINGS" ] || ! grep -q "\"$DIRECT_IP\"" "$SETTINGS"; then
+    PRINTER_HOST_HINT="$DIRECT_IP"
+  fi
+fi
+
 sleep 1
 if curl -fsS http://127.0.0.1:8080/api/settings >/dev/null; then
   echo
   echo "Done. The print bridge is running."
+  [ -n "${PRINTER_HOST_HINT:-}" ] && echo "The printer cable gets $PRINTER_HOST_HINT: power-cycle the printer, then in Printer settings tap Find (or type $PRINTER_HOST_HINT) and Save."
   [ -n "$TOKEN" ] && echo "Open https://print.sauravsood.com (after the tunnel's public hostname is set up)."
 else
   echo "The service didn't start. See: sudo journalctl -u print-bridge -n 50"
