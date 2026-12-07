@@ -82,8 +82,9 @@ def _unreachable(host: str, port: int, e: OSError) -> dict:
                 "Open Printer settings and tap Find.")
     else:
         # No route to host / timed out: nothing is answering at that address.
-        hint = ("Check the printer is switched on and its cable is plugged into the main router, "
-                "then open Printer settings and tap Find. Its address may have changed.")
+        hint = ("Check the printer is switched on and its network cable is plugged in, then "
+                "switch it off and on so it asks for an address again. Then open Printer "
+                "settings and tap Find. Its address may have changed.")
     return {"online": False, "ready": False, "message": "Can't reach printer",
             "detail": f"{host}:{port}: {reason}", "hint": hint}
 
